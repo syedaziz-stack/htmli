@@ -1,0 +1,1188 @@
+#!/usr/bin/env python3
+"""
+PDF to LMS-Ready HTML Converter
+================================
+Converts NCERT-style educational PDFs to responsive, semantic HTML.
+Extracts text, images, detects headings/sections, and packages output as a zip.
+
+Usage:
+    python pdf_to_html.py <input.pdf> [--output-dir <dir>]
+"""
+
+import argparse
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+import fitz  # PyMuPDF
+import pdfplumber
+from PIL import Image
+
+# ─────────────────────────────────────────────
+#  CONFIG
+# ─────────────────────────────────────────────
+MIN_IMAGE_SIZE = 80          # px; ignore tiny images (bullets, icons)
+IMAGE_QUALITY  = 85          # JPEG quality for saved images
+HEADING_PATTERNS = [
+    # Main numbered sections like "4.1 Motion in a Straight Line"
+    (r'^(\d+\.\d+(?:\.\d+)?)\s+([A-Z][^\n]{3,80})$', 'h2'),
+    # Chapter heading
+    (r'^Chapter\s+\d+', 'h1'),
+    # Section titles in ALL CAPS or Title Case with keywords
+    (r'^(At a Glance|Summary|Key Terms|Activities?|Pause and Ponder|'
+     r'Ready to Go Beyond|Think It Over|Revise,? Reflect,? Refine|'
+     r'The Journey Beyond|Bridging Science and Society|'
+     r"India'?s? Scientific Contributions?|Note|Example \d+)", 'special'),
+    # Figure captions
+    (r'^Fig\.\s+\d+', 'figcaption'),
+    # Table headers
+    (r'^Table\s+\d+[.:]', 'table-caption'),
+]
+
+SPECIAL_BOX_CLASSES = {
+    'At a Glance':                    'box-summary',
+    'Pause and Ponder':               'box-activity pause',
+    'Think It Over':                  'box-activity think',
+    'Ready to Go Beyond':             'box-advanced',
+    'Bridging Science and Society':   'box-society',
+    "India's Scientific Contributions": 'box-india',
+    'Note':                           'box-note',
+    'Activity':                       'box-activity activity',
+    'Revise, Reflect, Refine':        'box-exercises',
+    'The Journey Beyond':             'box-beyond',
+}
+
+EQUATION_PATTERNS = [
+    r'[a-z]\s*=\s*[a-z]\s*\+\s*[a-z]',    # v = u + at
+    r'\d+\s*m\s*s[⁻−\-]\s*[12²]',         # units like m s⁻¹
+    r'[a-z]_{?\d+}?',                       # subscript notation
+    r'[uvast]\s*=\s*[\d.]+',               # variable = number
+]
+
+
+# ─────────────────────────────────────────────
+#  TEXT EXTRACTION
+# ─────────────────────────────────────────────
+def extract_text_by_page(pdf_path: str) -> list[dict]:
+    """Extract text from each page with pdfplumber for layout awareness."""
+    pages = []
+    with pdfplumber.open(pdf_path) as pdf:
+        for i, page in enumerate(pdf.pages):
+            text = page.extract_text(x_tolerance=3, y_tolerance=3) or ""
+            pages.append({
+                'page_num': i + 1,
+                'text': text,
+                'width': page.width,
+                'height': page.height,
+            })
+    return pages
+
+
+# ─────────────────────────────────────────────
+#  IMAGE EXTRACTION
+# ─────────────────────────────────────────────
+def extract_images(pdf_path: str, output_dir: str) -> list[dict]:
+    """Extract meaningful images from PDF using PyMuPDF."""
+    images_dir = os.path.join(output_dir, 'images')
+    os.makedirs(images_dir, exist_ok=True)
+
+    doc = fitz.open(pdf_path)
+    extracted = []
+    seen_xrefs = set()
+
+    for page_num, page in enumerate(doc, start=1):
+        img_list = page.get_images(full=True)
+        for img_index, img in enumerate(img_list):
+            xref = img[0]
+            if xref in seen_xrefs:
+                continue
+            seen_xrefs.add(xref)
+
+            try:
+                base_img = doc.extract_image(xref)
+                img_bytes = base_img["image"]
+                img_ext = base_img["ext"]
+
+                # Open with Pillow to check size
+                pil_img = Image.open(io.BytesIO(img_bytes))
+                w, h = pil_img.size
+                if w < MIN_IMAGE_SIZE or h < MIN_IMAGE_SIZE:
+                    continue
+
+                # Convert CMYK / RGBA → RGB
+                if pil_img.mode in ('CMYK', 'RGBA', 'P', 'LA'):
+                    pil_img = pil_img.convert('RGB')
+
+                filename = f"img_p{page_num:02d}_{img_index:02d}.jpg"
+                filepath = os.path.join(images_dir, filename)
+                pil_img.save(filepath, 'JPEG', quality=IMAGE_QUALITY)
+
+                extracted.append({
+                    'page': page_num,
+                    'filename': filename,
+                    'width': w,
+                    'height': h,
+                    'path': filepath,
+                })
+            except Exception as e:
+                print(f"  [warn] Could not extract image xref={xref}: {e}")
+
+    doc.close()
+    print(f"  ✓ Extracted {len(extracted)} images")
+    return extracted
+
+
+# ─────────────────────────────────────────────
+#  TEXT → STRUCTURED BLOCKS
+# ─────────────────────────────────────────────
+def classify_line(line: str) -> tuple[str, str]:
+    """Return (block_type, matched_text) for a line."""
+    line = line.strip()
+    if not line:
+        return ('empty', '')
+
+    # Chapter heading
+    if re.match(r'^Chapter\s+\d+', line, re.I):
+        return ('h1', line)
+
+    # Numbered section like 4.1 or 4.1.2
+    m = re.match(r'^(\d+\.\d+(?:\.\d+)?)\s+(.+)$', line)
+    if m and len(m.group(2)) > 3:
+        depth = m.group(1).count('.')
+        tag = 'h2' if depth == 1 else 'h3'
+        return (tag, line)
+
+    # Special named boxes
+    for key in SPECIAL_BOX_CLASSES:
+        if line.lower().startswith(key.lower()):
+            return ('special', line)
+
+    # Figure caption
+    if re.match(r'^Fig\.\s*\d+', line):
+        return ('figcaption', line)
+
+    # Table caption
+    if re.match(r'^Table\s+\d+[.:]', line, re.I):
+        return ('table-caption', line)
+
+    # Example
+    if re.match(r'^Example\s+\d+', line):
+        return ('example-heading', line)
+
+    # Answer
+    if line.strip().lower() in ('answer:', 'answer'):
+        return ('answer-heading', line)
+
+    # Equation / formula heuristic
+    if re.match(r'^\s*[a-z]\s*=\s*', line) and len(line) < 80:
+        return ('equation', line)
+
+    # Numbered list item
+    if re.match(r'^\d+\.\s+\S', line):
+        return ('ol-item', line[line.index('.')+1:].strip())
+
+    # Bullet
+    if re.match(r'^[•\-\*►y]\s+', line):
+        return ('ul-item', re.sub(r'^[•\-\*►y]\s+', '', line))
+
+    return ('p', line)
+
+
+def parse_pages_to_blocks(pages: list[dict]) -> list[dict]:
+    """Convert raw page text into semantic blocks."""
+    blocks = []
+    current_special = None
+    current_special_lines = []
+    current_para_lines = []
+
+    def flush_para():
+        nonlocal current_para_lines
+        if current_para_lines:
+            text = ' '.join(current_para_lines).strip()
+            if text:
+                blocks.append({'type': 'p', 'text': text})
+            current_para_lines = []
+
+    def flush_special():
+        nonlocal current_special, current_special_lines
+        if current_special and current_special_lines:
+            blocks.append({
+                'type': 'special-box',
+                'title': current_special,
+                'css_class': SPECIAL_BOX_CLASSES.get(current_special, 'box-note'),
+                'lines': current_special_lines[:]
+            })
+        current_special = None
+        current_special_lines = []
+
+    chapter_heading_added = False
+
+    for page in pages:
+        lines = page['text'].split('\n')
+        # Metadata line at bottom (page numbers, timestamps) – skip
+        lines = [l for l in lines if not re.match(r'^Chapter-\d+\.indd', l)]
+
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                # Paragraph break
+                if current_special is not None:
+                    current_special_lines.append('')
+                else:
+                    flush_para()
+                continue
+
+            btype, btext = classify_line(line)
+
+            if btype == 'h1':
+                flush_para()
+                flush_special()
+                if not chapter_heading_added:
+                    blocks.append({'type': 'h1', 'text': btext, 'page': page['page_num']})
+                    chapter_heading_added = True
+                continue
+
+            if btype in ('h2', 'h3'):
+                flush_para()
+                flush_special()
+                blocks.append({'type': btype, 'text': btext, 'page': page['page_num']})
+                continue
+
+            if btype == 'special':
+                flush_para()
+                flush_special()
+                # Determine which box type
+                matched_key = next(
+                    (k for k in SPECIAL_BOX_CLASSES if line.lower().startswith(k.lower())), line
+                )
+                current_special = matched_key
+                current_special_lines = []
+                continue
+
+            if btype == 'figcaption':
+                flush_para()
+                if current_special is not None:
+                    current_special_lines.append(('figcaption', line))
+                else:
+                    blocks.append({'type': 'figcaption', 'text': line})
+                continue
+
+            if btype == 'table-caption':
+                flush_para()
+                blocks.append({'type': 'table-caption', 'text': line})
+                continue
+
+            if btype == 'example-heading':
+                flush_para()
+                blocks.append({'type': 'example-heading', 'text': line})
+                continue
+
+            if btype == 'answer-heading':
+                flush_para()
+                blocks.append({'type': 'answer-heading', 'text': line})
+                continue
+
+            if btype == 'equation':
+                flush_para()
+                if current_special is not None:
+                    current_special_lines.append(('equation', line))
+                else:
+                    blocks.append({'type': 'equation', 'text': line})
+                continue
+
+            if btype == 'ol-item':
+                flush_para()
+                if current_special is not None:
+                    current_special_lines.append(('ol-item', btext))
+                else:
+                    # Try to group consecutive ol-items
+                    if blocks and blocks[-1]['type'] == 'ol':
+                        blocks[-1]['items'].append(btext)
+                    else:
+                        blocks.append({'type': 'ol', 'items': [btext]})
+                continue
+
+            if btype == 'ul-item':
+                flush_para()
+                if current_special is not None:
+                    current_special_lines.append(('ul-item', btext))
+                else:
+                    if blocks and blocks[-1]['type'] == 'ul':
+                        blocks[-1]['items'].append(btext)
+                    else:
+                        blocks.append({'type': 'ul', 'items': [btext]})
+                continue
+
+            # Regular paragraph text
+            if current_special is not None:
+                current_special_lines.append(('p', line))
+            else:
+                current_para_lines.append(line)
+
+    flush_para()
+    flush_special()
+    return blocks
+
+
+# ─────────────────────────────────────────────
+#  FORMULA RENDERING HELPERS
+# ─────────────────────────────────────────────
+def format_equation(text: str) -> str:
+    """Wrap equation text for KaTeX rendering attempt, fallback to styled code."""
+    # Escape HTML
+    text = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    # Replace superscripts
+    text = re.sub(r'(\w+)\^(\d)', r'\1<sup>\2</sup>', text)
+    text = re.sub(r'[⁻−\-]1\b', '<sup>−1</sup>', text)
+    text = re.sub(r'[⁻−\-]2\b', '<sup>−2</sup>', text)
+    return f'<span class="formula">{text}</span>'
+
+
+def format_text(text: str) -> str:
+    """Apply inline formatting: bold keywords, superscripts, subscripts."""
+    # Bold defined terms (coloured in source)
+    bold_terms = [
+        'linear motion', 'reference point', 'position', 'displacement',
+        'average speed', 'average velocity', 'average acceleration',
+        'uniform motion', 'non-uniform motion', 'kinematic equations',
+        'uniform circular motion', 'SI unit', 'magnitude', 'rate of change',
+        'in motion', 'at rest', 'origin', 'scalar', 'vector', 'acceleration',
+        'instantaneous velocity', 'instantaneous acceleration'
+    ]
+    for term in bold_terms:
+        pattern = re.compile(r'\b(' + re.escape(term) + r')\b', re.I)
+        text = pattern.sub(r'<strong>\1</strong>', text)
+
+    # Superscripts: m s–1, m s–2, m/s2
+    text = re.sub(r'(\d)\s*[−\-]\s*([12])', r'\1<sup>−\2</sup>', text)
+    text = re.sub(r'(\w)\^(\d)', r'\1<sup>\2</sup>', text)
+
+    # Subscripts
+    text = re.sub(r'([a-z])_(\d)', r'\1<sub>\2</sub>', text)
+
+    # Escape stray HTML (already done for equations separately)
+    return text
+
+
+# ─────────────────────────────────────────────
+#  BUILD TOC
+# ─────────────────────────────────────────────
+def build_toc(blocks: list[dict]) -> list[dict]:
+    """Extract headings for table of contents."""
+    toc = []
+    for b in blocks:
+        if b['type'] in ('h1', 'h2', 'h3'):
+            slug = re.sub(r'[^a-z0-9]+', '-', b['text'].lower()).strip('-')
+            toc.append({'level': b['type'], 'text': b['text'], 'slug': slug})
+    return toc
+
+
+def slugify(text: str) -> str:
+    return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')
+
+
+# ─────────────────────────────────────────────
+#  HTML GENERATION
+# ─────────────────────────────────────────────
+def blocks_to_html(blocks: list[dict], images: list[dict]) -> str:
+    """Convert structured blocks to HTML fragments."""
+    html_parts = []
+    image_iter = iter(images)
+    next_image = next(image_iter, None)
+    section_open = False
+    current_page = 1
+
+    def maybe_insert_image(after_page: int) -> str:
+        nonlocal next_image
+        img_html = ''
+        while next_image and next_image['page'] <= after_page + 1:
+            fname = next_image['filename']
+            w, h = next_image['width'], next_image['height']
+            # Determine figure class by aspect ratio
+            if w > h * 1.5:
+                fig_class = 'fig-landscape'
+            elif h > w * 1.5:
+                fig_class = 'fig-portrait'
+            else:
+                fig_class = 'fig-square'
+            img_html += (
+                f'<figure class="chapter-figure {fig_class}">'
+                f'<img src="images/{fname}" alt="Figure from page {next_image["page"]}" '
+                f'loading="lazy" width="{min(w,800)}">'
+                f'</figure>\n'
+            )
+            next_image = next(image_iter, None)
+        return img_html
+
+    for i, block in enumerate(blocks):
+        btype = block['type']
+
+        if btype == 'h1':
+            if section_open:
+                html_parts.append('</section>\n')
+            slug = slugify(block['text'])
+            html_parts.append(
+                f'<header class="chapter-header">'
+                f'<div class="chapter-badge">Chapter</div>'
+                f'<h1 id="{slug}">{block["text"]}</h1>'
+                f'</header>\n'
+            )
+            section_open = False
+
+        elif btype == 'h2':
+            if section_open:
+                html_parts.append('</section>\n')
+            slug = slugify(block['text'])
+            # Insert any pending images before major sections
+            html_parts.append(maybe_insert_image(block.get('page', 1)))
+            html_parts.append(
+                f'<section class="content-section" aria-labelledby="{slug}">\n'
+                f'<h2 id="{slug}">{block["text"]}</h2>\n'
+            )
+            section_open = True
+
+        elif btype == 'h3':
+            slug = slugify(block['text'])
+            html_parts.append(f'<h3 id="{slug}">{block["text"]}</h3>\n')
+
+        elif btype == 'p':
+            text = format_text(block['text'])
+            html_parts.append(f'<p>{text}</p>\n')
+
+        elif btype == 'ul':
+            items_html = ''.join(f'<li>{format_text(item)}</li>' for item in block['items'])
+            html_parts.append(f'<ul class="content-list">{items_html}</ul>\n')
+
+        elif btype == 'ol':
+            items_html = ''.join(f'<li>{format_text(item)}</li>' for item in block['items'])
+            html_parts.append(f'<ol class="content-list">{items_html}</ol>\n')
+
+        elif btype == 'equation':
+            eq = format_equation(block['text'])
+            html_parts.append(f'<div class="equation-block">{eq}</div>\n')
+
+        elif btype == 'example-heading':
+            html_parts.append(
+                f'<div class="example-block">'
+                f'<span class="example-label">{block["text"]}</span>\n'
+            )
+
+        elif btype == 'answer-heading':
+            html_parts.append(f'<p class="answer-label">Answer:</p>\n')
+
+        elif btype == 'figcaption':
+            html_parts.append(f'<p class="fig-caption">{block["text"]}</p>\n')
+
+        elif btype == 'table-caption':
+            html_parts.append(f'<p class="table-caption">{block["text"]}</p>\n')
+
+        elif btype == 'special-box':
+            css = block.get('css_class', 'box-note')
+            title = block.get('title', '')
+            lines = block.get('lines', [])
+            inner = render_special_lines(lines)
+            icon = get_box_icon(css)
+            html_parts.append(
+                f'<aside class="content-box {css}">'
+                f'<div class="box-header">{icon}<span class="box-title">{title}</span></div>'
+                f'<div class="box-body">{inner}</div>'
+                f'</aside>\n'
+            )
+
+    if section_open:
+        html_parts.append('</section>\n')
+
+    # Flush remaining images
+    html_parts.append(maybe_insert_image(9999))
+
+    return ''.join(html_parts)
+
+
+def render_special_lines(lines: list) -> str:
+    """Render the interior of a special box."""
+    html = ''
+    ol_open = False
+    ul_open = False
+
+    def close_lists():
+        nonlocal ol_open, ul_open, html
+        if ol_open:
+            html += '</ol>'
+            ol_open = False
+        if ul_open:
+            html += '</ul>'
+            ul_open = False
+
+    for item in lines:
+        if isinstance(item, str):
+            if not item.strip():
+                close_lists()
+                continue
+            close_lists()
+            html += f'<p>{format_text(item)}</p>'
+        elif isinstance(item, tuple):
+            kind, text = item
+            if kind == 'p':
+                close_lists()
+                html += f'<p>{format_text(text)}</p>'
+            elif kind == 'ol-item':
+                if not ol_open:
+                    close_lists()
+                    html += '<ol class="content-list">'
+                    ol_open = True
+                html += f'<li>{format_text(text)}</li>'
+            elif kind == 'ul-item':
+                if not ul_open:
+                    close_lists()
+                    html += '<ul class="content-list">'
+                    ul_open = True
+                html += f'<li>{format_text(text)}</li>'
+            elif kind == 'equation':
+                close_lists()
+                html += f'<div class="equation-block">{format_equation(text)}</div>'
+            elif kind == 'figcaption':
+                close_lists()
+                html += f'<p class="fig-caption">{text}</p>'
+
+    close_lists()
+    return html
+
+
+def get_box_icon(css_class: str) -> str:
+    icons = {
+        'box-summary':  '📋',
+        'box-activity': '✏️',
+        'box-advanced': '🚀',
+        'box-society':  '🌍',
+        'box-india':    '🇮🇳',
+        'box-note':     'ℹ️',
+        'box-exercises':'📝',
+        'box-beyond':   '🔭',
+        'pause':        '⏸️',
+        'think':        '💡',
+    }
+    for key, icon in icons.items():
+        if key in css_class:
+            return f'<span class="box-icon" aria-hidden="true">{icon}</span>'
+    return ''
+
+
+# ─────────────────────────────────────────────
+#  CSS GENERATION
+# ─────────────────────────────────────────────
+def generate_css() -> str:
+    return """\
+/* ===================================================
+   LMS-Ready Chapter Stylesheet
+   NCERT Exploration | Grade 9 Science
+   =================================================== */
+
+/* ── Reset & Base ─────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --blue-dark:   #1a3a5c;
+  --blue-mid:    #2563a8;
+  --blue-light:  #dbeafe;
+  --teal:        #0f766e;
+  --amber:       #d97706;
+  --amber-light: #fef3c7;
+  --green:       #166534;
+  --green-light: #dcfce7;
+  --red:         #991b1b;
+  --red-light:   #fee2e2;
+  --purple:      #4c1d95;
+  --purple-light:#ede9fe;
+  --slate-50:    #f8fafc;
+  --slate-100:   #f1f5f9;
+  --slate-200:   #e2e8f0;
+  --slate-600:   #475569;
+  --slate-700:   #334155;
+  --slate-900:   #0f172a;
+  --white:       #ffffff;
+
+  --font-heading: 'Georgia', 'Times New Roman', serif;
+  --font-body:    'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --font-mono:    'Courier New', Courier, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --shadow-sm: 0 1px 3px rgba(0,0,0,.10);
+  --shadow-md: 0 4px 12px rgba(0,0,0,.12);
+}
+
+html { scroll-behavior: smooth; }
+
+body {
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.75;
+  color: var(--slate-700);
+  background: var(--slate-50);
+}
+
+/* ── Layout ───────────────────────────────────────── */
+.page-wrapper {
+  display: flex;
+  min-height: 100vh;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  width: 260px;
+  flex-shrink: 0;
+  background: var(--blue-dark);
+  color: var(--white);
+  overflow-y: auto;
+  padding: 0;
+  z-index: 100;
+  transition: transform .3s ease;
+}
+
+.sidebar-header {
+  padding: 20px 18px 14px;
+  background: rgba(0,0,0,.25);
+  font-size: .7rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: rgba(255,255,255,.65);
+}
+
+.sidebar-title {
+  font-size: .95rem;
+  font-weight: 700;
+  color: var(--white);
+  margin-top: 4px;
+}
+
+.toc-nav { padding: 12px 0 24px; }
+
+.toc-nav a {
+  display: block;
+  padding: 6px 18px;
+  font-size: .82rem;
+  color: rgba(255,255,255,.78);
+  text-decoration: none;
+  border-left: 3px solid transparent;
+  transition: all .15s;
+}
+.toc-nav a:hover,
+.toc-nav a.active {
+  color: var(--white);
+  background: rgba(255,255,255,.1);
+  border-left-color: #60a5fa;
+}
+.toc-nav a.level-h1 { font-weight: 700; color: var(--white); }
+.toc-nav a.level-h2 { padding-left: 22px; }
+.toc-nav a.level-h3 { padding-left: 34px; font-size: .78rem; }
+
+.main-content {
+  flex: 1;
+  min-width: 0;
+  padding: 0 0 80px;
+}
+
+.content-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 0 28px;
+}
+
+/* ── Progress Bar ─────────────────────────────────── */
+.progress-bar-wrap {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  height: 3px;
+  background: transparent;
+  z-index: 999;
+}
+#progress-bar {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #60a5fa, #34d399);
+  transition: width .1s linear;
+}
+
+/* ── Chapter Header ───────────────────────────────── */
+.chapter-header {
+  background: linear-gradient(135deg, var(--blue-dark) 0%, var(--blue-mid) 100%);
+  color: var(--white);
+  padding: 56px 28px 48px;
+  margin-bottom: 40px;
+}
+
+.chapter-badge {
+  display: inline-block;
+  background: rgba(255,255,255,.2);
+  border: 1px solid rgba(255,255,255,.35);
+  color: var(--white);
+  font-size: .72rem;
+  font-weight: 700;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  padding: 4px 12px;
+  border-radius: 20px;
+  margin-bottom: 14px;
+}
+
+.chapter-header h1 {
+  font-family: var(--font-heading);
+  font-size: clamp(1.8rem, 4vw, 2.6rem);
+  font-weight: 700;
+  line-height: 1.2;
+  max-width: 680px;
+}
+
+/* ── Section Headings ─────────────────────────────── */
+.content-section {
+  margin-bottom: 48px;
+  padding-top: 8px;
+}
+
+h2 {
+  font-family: var(--font-heading);
+  font-size: 1.45rem;
+  font-weight: 700;
+  color: var(--blue-dark);
+  padding-bottom: 10px;
+  border-bottom: 2px solid var(--blue-light);
+  margin: 40px 0 18px;
+}
+
+h3 {
+  font-size: 1.12rem;
+  font-weight: 700;
+  color: var(--teal);
+  margin: 28px 0 12px;
+}
+
+/* ── Paragraphs & Lists ───────────────────────────── */
+p { margin-bottom: 14px; }
+
+.content-list {
+  padding-left: 1.5rem;
+  margin-bottom: 16px;
+}
+.content-list li { margin-bottom: 6px; }
+
+/* ── Figures ──────────────────────────────────────── */
+.chapter-figure {
+  margin: 24px auto;
+  text-align: center;
+}
+.chapter-figure img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  border: 1px solid var(--slate-200);
+}
+.fig-landscape { max-width: 720px; }
+.fig-portrait  { max-width: 360px; }
+.fig-square    { max-width: 480px; }
+
+.fig-caption {
+  font-size: .82rem;
+  color: var(--slate-600);
+  text-align: center;
+  margin-top: 6px;
+  font-style: italic;
+}
+
+.table-caption {
+  font-size: .88rem;
+  font-weight: 700;
+  color: var(--blue-dark);
+  text-align: center;
+  margin: 12px 0 4px;
+}
+
+/* ── Equations ────────────────────────────────────── */
+.equation-block {
+  background: var(--slate-100);
+  border-left: 4px solid var(--blue-mid);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  padding: 12px 20px;
+  margin: 16px 0;
+  font-family: var(--font-mono);
+  font-size: .95rem;
+  color: var(--slate-900);
+  overflow-x: auto;
+}
+.formula { font-family: var(--font-mono); }
+
+/* ── Examples ─────────────────────────────────────── */
+.example-block {
+  background: var(--white);
+  border: 1px solid var(--slate-200);
+  border-radius: var(--radius-md);
+  padding: 18px 20px 14px;
+  margin: 20px 0;
+  box-shadow: var(--shadow-sm);
+}
+.example-label {
+  font-weight: 700;
+  color: var(--blue-mid);
+  font-size: .9rem;
+  display: block;
+  margin-bottom: 8px;
+}
+.answer-label {
+  font-weight: 700;
+  color: var(--teal);
+  margin: 10px 0 4px;
+}
+
+/* ── Content Boxes ────────────────────────────────── */
+.content-box {
+  border-radius: var(--radius-lg);
+  padding: 20px 22px;
+  margin: 24px 0;
+  border: 1px solid transparent;
+}
+.box-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.box-icon { font-size: 1.1rem; }
+.box-title {
+  font-weight: 700;
+  font-size: .9rem;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+
+.box-summary {
+  background: var(--blue-light);
+  border-color: #93c5fd;
+}
+.box-summary .box-title { color: var(--blue-dark); }
+
+.box-activity {
+  background: var(--amber-light);
+  border-color: #fcd34d;
+}
+.box-activity .box-title { color: #92400e; }
+
+.box-advanced {
+  background: var(--purple-light);
+  border-color: #c4b5fd;
+}
+.box-advanced .box-title { color: var(--purple); }
+
+.box-society {
+  background: var(--green-light);
+  border-color: #86efac;
+}
+.box-society .box-title { color: var(--green); }
+
+.box-india {
+  background: #fff7ed;
+  border-color: #fed7aa;
+}
+.box-india .box-title { color: #9a3412; }
+
+.box-note {
+  background: var(--slate-100);
+  border-color: var(--slate-200);
+}
+.box-note .box-title { color: var(--slate-700); }
+
+.box-exercises {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+.box-exercises .box-title { color: var(--green); }
+
+.box-beyond {
+  background: #fdf4ff;
+  border-color: #e879f9;
+}
+.box-beyond .box-title { color: #86198f; }
+
+/* ── Mobile Hamburger ─────────────────────────────── */
+.menu-toggle {
+  display: none;
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  width: 48px; height: 48px;
+  background: var(--blue-mid);
+  color: var(--white);
+  border: none;
+  border-radius: 50%;
+  font-size: 1.3rem;
+  cursor: pointer;
+  z-index: 200;
+  box-shadow: var(--shadow-md);
+  align-items: center;
+  justify-content: center;
+}
+
+/* ── Print ────────────────────────────────────────── */
+@media print {
+  .sidebar, .menu-toggle, #progress-bar { display: none !important; }
+  .main-content { padding-left: 0; }
+  body { font-size: 12pt; }
+  h2 { page-break-before: always; }
+}
+
+/* ── Responsive ───────────────────────────────────── */
+@media (max-width: 860px) {
+  .sidebar {
+    position: fixed;
+    left: 0; top: 0; bottom: 0;
+    transform: translateX(-100%);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .main-content { padding-left: 0; }
+  .menu-toggle { display: flex; }
+  .content-inner { padding: 0 16px; }
+  .chapter-header { padding: 36px 16px 30px; }
+}
+
+@media (max-width: 480px) {
+  h2 { font-size: 1.2rem; }
+  .chapter-header h1 { font-size: 1.5rem; }
+  .equation-block { font-size: .82rem; padding: 10px 14px; }
+}
+
+/* ── Accessibility ────────────────────────────────── */
+:focus-visible {
+  outline: 3px solid #60a5fa;
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; }
+}
+"""
+
+
+# ─────────────────────────────────────────────
+#  FULL HTML PAGE
+# ─────────────────────────────────────────────
+def generate_html(
+    chapter_title: str,
+    content_html: str,
+    toc: list[dict],
+    subject: str = "Science",
+    grade: str = "Grade 9",
+) -> str:
+    toc_links = ''
+    for item in toc:
+        toc_links += (
+            f'<a href="#{item["slug"]}" class="level-{item["level"]}" '
+            f'title="{item["text"]}">{item["text"]}</a>\n'
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="{chapter_title} - NCERT {subject} {grade}">
+  <title>{chapter_title} | NCERT {grade}</title>
+
+  <!-- Stylesheet -->
+  <link rel="stylesheet" href="css/styles.css">
+
+  <!-- KaTeX for math (CDN, optional) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css"
+        integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV"
+        crossorigin="anonymous">
+</head>
+<body>
+
+<!-- Reading progress -->
+<div class="progress-bar-wrap" aria-hidden="true"><div id="progress-bar"></div></div>
+
+<div class="page-wrapper">
+
+  <!-- Sidebar / TOC -->
+  <nav class="sidebar" id="sidebar" aria-label="Table of Contents">
+    <div class="sidebar-header">
+      <div>NCERT {grade} · {subject}</div>
+      <div class="sidebar-title">Contents</div>
+    </div>
+    <div class="toc-nav">
+      {toc_links}
+    </div>
+  </nav>
+
+  <!-- Main Content -->
+  <main class="main-content" id="main-content">
+    <div class="content-inner">
+      {content_html}
+    </div>
+  </main>
+
+</div><!-- .page-wrapper -->
+
+<!-- Mobile menu toggle -->
+<button class="menu-toggle" id="menu-toggle" aria-label="Toggle navigation" aria-expanded="false">
+  ☰
+</button>
+
+<script>
+// ── Progress bar ───────────────────────────────────
+const bar = document.getElementById('progress-bar');
+window.addEventListener('scroll', () => {{
+  const pct = (window.scrollY / (document.body.scrollHeight - window.innerHeight)) * 100;
+  bar.style.width = Math.min(100, pct) + '%';
+}}, {{ passive: true }});
+
+// ── Active TOC highlight ───────────────────────────
+const headings = document.querySelectorAll('h1[id], h2[id], h3[id]');
+const tocLinks = document.querySelectorAll('.toc-nav a');
+const observer = new IntersectionObserver(entries => {{
+  entries.forEach(e => {{
+    if (e.isIntersecting) {{
+      tocLinks.forEach(l => l.classList.remove('active'));
+      const a = document.querySelector(`.toc-nav a[href="#${{e.target.id}}"]`);
+      if (a) a.classList.add('active');
+    }}
+  }});
+}}, {{ rootMargin: '-20% 0px -70% 0px' }});
+headings.forEach(h => observer.observe(h));
+
+// ── Mobile sidebar toggle ──────────────────────────
+const sidebar  = document.getElementById('sidebar');
+const menuBtn  = document.getElementById('menu-toggle');
+menuBtn.addEventListener('click', () => {{
+  const open = sidebar.classList.toggle('open');
+  menuBtn.setAttribute('aria-expanded', open);
+  menuBtn.textContent = open ? '✕' : '☰';
+}});
+document.addEventListener('click', e => {{
+  if (sidebar.classList.contains('open') &&
+      !sidebar.contains(e.target) && e.target !== menuBtn) {{
+    sidebar.classList.remove('open');
+    menuBtn.setAttribute('aria-expanded', false);
+    menuBtn.textContent = '☰';
+  }}
+}});
+
+// ── Keyboard: ESC closes sidebar ──────────────────
+document.addEventListener('keydown', e => {{
+  if (e.key === 'Escape' && sidebar.classList.contains('open')) {{
+    sidebar.classList.remove('open');
+    menuBtn.focus();
+  }}
+}});
+</script>
+</body>
+</html>
+"""
+
+
+# ─────────────────────────────────────────────
+#  ZIP PACKAGING
+# ─────────────────────────────────────────────
+def package_zip(output_dir: str, zip_path: str):
+    """Create a zip archive of the output directory."""
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(output_dir):
+            for file in files:
+                full = os.path.join(root, file)
+                arc = os.path.relpath(full, output_dir)
+                zf.write(full, arc)
+    size_kb = os.path.getsize(zip_path) // 1024
+    print(f"  ✓ Package zipped → {zip_path} ({size_kb} KB)")
+
+
+# ─────────────────────────────────────────────
+#  MAIN
+# ─────────────────────────────────────────────
+def convert(pdf_path: str, output_dir: str):
+    pdf_path = os.path.abspath(pdf_path)
+    output_dir = os.path.abspath(output_dir)
+
+    print(f"\n📄 Converting: {pdf_path}")
+    print(f"📁 Output dir: {output_dir}\n")
+
+    # 1. Create output structure
+    css_dir = os.path.join(output_dir, 'css')
+    img_dir = os.path.join(output_dir, 'images')
+    os.makedirs(css_dir, exist_ok=True)
+    os.makedirs(img_dir, exist_ok=True)
+
+    # 2. Extract text
+    print("1. Extracting text …")
+    pages = extract_text_by_page(pdf_path)
+    print(f"   ✓ {len(pages)} pages")
+
+    # 3. Extract images
+    print("2. Extracting images …")
+    images = extract_images(pdf_path, output_dir)
+
+    # 4. Parse blocks
+    print("3. Parsing structure …")
+    blocks = parse_pages_to_blocks(pages)
+    headings = [b for b in blocks if b['type'] in ('h1','h2','h3')]
+    print(f"   ✓ {len(blocks)} blocks, {len(headings)} headings")
+
+    # 5. Build TOC
+    toc = build_toc(blocks)
+
+    # 6. Determine chapter title
+    h1_blocks = [b for b in blocks if b['type'] == 'h1']
+    chapter_title = h1_blocks[0]['text'] if h1_blocks else Path(pdf_path).stem
+
+    # 7. Generate HTML content
+    print("4. Generating HTML …")
+    content_html = blocks_to_html(blocks, images)
+
+    # 8. Write index.html
+    html_page = generate_html(chapter_title, content_html, toc)
+    index_path = os.path.join(output_dir, 'index.html')
+    with open(index_path, 'w', encoding='utf-8') as f:
+        f.write(html_page)
+    print(f"   ✓ index.html ({len(html_page)//1024} KB)")
+
+    # 9. Write styles.css
+    css_path = os.path.join(css_dir, 'styles.css')
+    with open(css_path, 'w', encoding='utf-8') as f:
+        f.write(generate_css())
+    print(f"   ✓ css/styles.css")
+
+    # 10. Zip everything
+    print("5. Packaging …")
+    zip_path = os.path.join(os.path.dirname(output_dir), 'package.zip')
+    package_zip(output_dir, zip_path)
+
+    print(f"\n✅ Done!\n")
+    print(f"   index.html  → {index_path}")
+    print(f"   styles.css  → {css_path}")
+    print(f"   images/     → {img_dir} ({len(images)} files)")
+    print(f"   package.zip → {zip_path}\n")
+
+    return {
+        'index': index_path,
+        'css': css_path,
+        'images': img_dir,
+        'zip': zip_path,
+    }
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Convert PDF to LMS-ready HTML')
+    parser.add_argument('pdf', help='Path to input PDF')
+    parser.add_argument('--output-dir', default='output', help='Output directory')
+    args = parser.parse_args()
+
+    if not os.path.exists(args.pdf):
+        print(f"Error: PDF not found: {args.pdf}", file=sys.stderr)
+        sys.exit(1)
+
+    convert(args.pdf, args.output_dir)
